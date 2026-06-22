@@ -23,6 +23,33 @@ def test_config_resolves_worldsim_input_relative_to_config_file(tmp_path: Path) 
     assert loaded.worldsim_input == str((tmp_path / "worlds" / "input.json").resolve())
 
 
+def test_config_resolves_local_suite_and_report_outputs_relative_to_config_file(tmp_path: Path) -> None:
+    config = tmp_path / "configs" / "wendell.toml"
+    config.parent.mkdir()
+    config.write_text(
+        "\n".join(
+            [
+                'project = "agent"',
+                'suite = "../tests/wendell/refunds.json"',
+                'reporters = ["default", "json", "junit"]',
+                "[output_file]",
+                'json = "../reports/results.json"',
+                'junit = "../reports/junit.xml"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = RunnerConfig.from_file(config)
+
+    assert loaded.suite == str((tmp_path / "tests" / "wendell" / "refunds.json").resolve())
+    assert loaded.reporters == ("default", "json", "junit")
+    assert loaded.output_file == {
+        "json": str((tmp_path / "reports" / "results.json").resolve()),
+        "junit": str((tmp_path / "reports" / "junit.xml").resolve()),
+    }
+
+
 def test_config_requires_project(tmp_path: Path) -> None:
     config = tmp_path / "wendell.toml"
     config.write_text('agent_command = "python scripts/agent.py"\n', encoding="utf-8")

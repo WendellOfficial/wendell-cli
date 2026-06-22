@@ -1,0 +1,29 @@
+name: Wendell Local Example
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  refund-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Wendell CLI
+        run: python -m pip install -e .
+
+      - name: Run Python refund agent tests
+        run: wendell test --config examples/refund-agent/wendell.toml --reporter default --reporter junit --output-file.junit wendell-results/python-junit.xml
+
+      - name: Run Node refund agent tests
+        run: wendell test --config examples/refund-agent/wendell.node.toml --reporter default --reporter junit --output-file.junit wendell-results/node-junit.xml

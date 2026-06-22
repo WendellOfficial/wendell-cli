@@ -31,11 +31,14 @@ class RunnerConfig:
     world_version: str | None = None
     scenario_pack: str | None = None
     scenario_pack_version: str | None = None
+    suite: str | None = None
     worldsim_input: str | None = None
     agent: str = "careful"
     agent_command: str | None = None
     agent_timeout_seconds: float = 120.0
     upload_traces: bool = True
+    reporters: tuple[str, ...] = ("default",)
+    output_file: dict[str, str] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
     external_ci_ref: dict[str, Any] = field(default_factory=dict)
     gates: GateConfig = field(default_factory=GateConfig)
@@ -72,6 +75,13 @@ class RunnerConfig:
             input_path = Path(worldsim_input)
             if not input_path.is_absolute():
                 worldsim_input = str((base_dir / input_path).resolve())
+        suite = data.get("suite")
+        if suite and base_dir:
+            suite_path = Path(suite)
+            if not suite_path.is_absolute():
+                suite = str((base_dir / suite_path).resolve())
+        reporters = _string_tuple(data.get("reporters", ["default"]), "reporters")
+        output_file = _output_file_map(data.get("output_file", {}), base_dir=base_dir)
         return cls(
             project=project.strip(),
             mode=mode,
@@ -81,11 +91,14 @@ class RunnerConfig:
             world_version=data.get("world_version"),
             scenario_pack=data.get("scenario_pack"),
             scenario_pack_version=data.get("scenario_pack_version"),
+            suite=suite,
             worldsim_input=worldsim_input,
             agent=str(data.get("agent", "careful")),
             agent_command=data.get("agent_command"),
             agent_timeout_seconds=agent_timeout_seconds,
             upload_traces=bool(data.get("upload_traces", True)),
+            reporters=reporters,
+            output_file=output_file,
             metadata=dict(data.get("metadata", {})),
             external_ci_ref=dict(data.get("external_ci_ref", {})),
             gates=gates,
@@ -103,3 +116,30 @@ def _positive_number(value: Any, label: str) -> float:
     if number <= 0:
         raise ValueError(f"config field `{label}` must be a positive number.")
     return number
+
+
+def _string_tuple(value: Any, label: str) -> tuple[str, ...]:
+    if isinstance(value, str):
+        items = [value]
+    elif isinstance(value, list):
+        items = value
+    else:
+        raise ValueError(f"config field `{label}` must be a string or list of strings.")
+    normalized = tuple(str(item).strip() for item in items if str(item).strip())
+    if not normalized:
+        raise ValueError(f"config field `{label}` must include at least one value.")
+    return normalized
+
+
+def _output_file_map(value: Any, *, base_dir: Path | None) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("config field `output_file` must be a table.")
+    output: dict[str, str] = {}
+    for key, raw_path in value.items():
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("config field `output_file` values must be non-empty strings.")
+        path = Path(raw_path)
+        output[str(key)] = str((base_dir / path).resolve()) if base_dir and not path.is_absolute() else str(path)
+    return output
