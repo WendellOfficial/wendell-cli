@@ -15,6 +15,8 @@ import shlex
 import subprocess
 import sys
 from typing import Any, Sequence
+from xml.sax.saxutils import escape as xml_escape
+from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 from .auth import StoredCredentials, credentials_path, delete_credentials, load_credentials, store_credentials
 from .config import RunnerConfig
@@ -213,7 +215,7 @@ def _test_main(argv: Sequence[str]) -> int:
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
-        _print_test_result(decision, suite)
+        _emit_test_reporters(payload, config)
     return decision.exit_code
 
 
@@ -2185,7 +2187,7 @@ def _should_upload_traces(config: RunnerConfig) -> bool:
 
 
 def _print_test_result(decision, suite: SuiteResult) -> None:
-    print(f"Wendell Test: {decision.status}")
+    print(f"Wendell Test: {decision.status.upper()}")
     print(f"Suite: {suite.project}")
     print(f"Score: {suite.suite_score:.2f}")
     print(f"Critical failures: {suite.critical_failure_count}")
@@ -2194,6 +2196,165 @@ def _print_test_result(decision, suite: SuiteResult) -> None:
         for reason in decision.reasons:
             print(f"- {reason}")
     _print_failure_details(suite)
+
+
+def _emit_test_reporters(payload: dict[str, Any], config: RunnerConfig) -> None:
+    reporters = config.reporters or ("default",)
+    for reporter in reporters:
+        if reporter == "default":
+            decision = _payload_decision(payload)
+            suite = _payload_suite_result(payload)
+            if decision is not None and suite is not None:
+                _print_test_result(decision, suite)
+        elif reporter == "json":
+            _emit_json_report(payload, config.output_file.get("json"))
+        elif reporter == "junit":
+            _emit_junit_report(payload, config.output_file.get("junit"))
+        elif reporter == "github":
+            _emit_github_report(payload, config.output_file.get("github"))
+        else:
+            print(f"Wendell warning: unsupported reporter `{reporter}`", file=sys.stderr)
+
+
+def _payload_decision(payload: dict[str, Any]):
+    class PayloadDecision:
+        def __init__(self, status: str, reasons: list[str]) -> None:
+            self.status = status
+            self.reasons = tuple(reasons)
+
+    status = payload.get("decision")
+    reasons = payload.get("reasons", [])
+    if not isinstance(status, str) or not isinstance(reasons, list):
+        return None
+    return PayloadDecision(status, [str(item) for item in reasons])
+
+
+def _payload_suite_result(payload: dict[str, Any]) -> SuiteResult | None:
+    suite = payload.get("suite")
+    if not isinstance(suite, dict):
+        return None
+    scenario_results = []
+    for item in suite.get("scenario_results", []):
+        if not isinstance(item, dict):
+            continue
+        scenario_results.append(
+            ScenarioResult(
+                scenario_id=str(item.get("scenario_id") or "scenario"),
+                score=float(item.get("score") or 0.0),
+                critical_failures=tuple(str(value) for value in item.get("critical_failures", []) if value),
+                step_statuses=dict(item.get("step_statuses", {})),
+                dimensions=dict(item.get("dimensions", {})),
+                assertion_results=tuple(dict(value) for value in item.get("assertion_results", []) if isinstance(value, dict)),
+                missed_expectations=tuple(str(value) for value in item.get("missed_expectations", []) if value),
+                improvement_prompts=tuple(str(value) for value in item.get("improvement_prompts", []) if value),
+                trace_id=str(item.get("trace_id")) if item.get("trace_id") else None,
+                trajectory=item.get("trajectory") if isinstance(item.get("trajectory"), dict) else None,
+            )
+        )
+    return SuiteResult(
+        project=str(suite.get("project") or "wendell"),
+        world=str(suite.get("world")) if suite.get("world") else None,
+        scenario_pack=str(suite.get("scenario_pack")) if suite.get("scenario_pack") else None,
+        scenario_results=tuple(scenario_results),
+        metadata=dict(suite.get("metadata", {})),
+    )
+
+
+def _emit_json_report(payload: dict[str, Any], output_file: str | None) -> None:
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if output_file:
+        _write_report_file(Path(output_file), text)
+    else:
+        print(text, end="")
+
+
+def _emit_junit_report(payload: dict[str, Any], output_file: str | None) -> None:
+    suite = payload.get("suite") if isinstance(payload.get("suite"), dict) else {}
+    scenarios = suite.get("scenario_results") if isinstance(suite.get("scenario_results"), list) else []
+    failures = [item for item in scenarios if isinstance(item, dict) and _scenario_failed(item)]
+    suite_name = str(suite.get("world") or suite.get("project") or "Wendell")
+    project = str(suite.get("project") or "wendell")
+    lines = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        (
+            f"<testsuite name={xml_quoteattr(suite_name)} tests=\"{len(scenarios)}\" "
+            f"failures=\"{len(failures)}\" errors=\"0\" skipped=\"0\">"
+        ),
+    ]
+    for item in scenarios:
+        if not isinstance(item, dict):
+            continue
+        scenario_id = str(item.get("scenario_id") or "scenario")
+        lines.append(f"  <testcase classname={xml_quoteattr(project)} name={xml_quoteattr(scenario_id)} time=\"0\">")
+        if _scenario_failed(item):
+            message = _scenario_failure_message(item)
+            lines.append(f"    <failure message={xml_quoteattr(message)}>{xml_escape(message)}</failure>")
+        lines.append("  </testcase>")
+    lines.append("</testsuite>")
+    text = "\n".join(lines) + "\n"
+    if output_file:
+        _write_report_file(Path(output_file), text)
+    else:
+        print(text, end="")
+
+
+def _emit_github_report(payload: dict[str, Any], output_file: str | None) -> None:
+    lines = _github_summary_lines(payload)
+    if not lines:
+        return
+    text = "\n".join(lines) + "\n"
+    if output_file:
+        _write_report_file(Path(output_file), text)
+        return
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if summary_path:
+        with Path(summary_path).open("a", encoding="utf-8") as summary:
+            summary.write(text)
+
+
+def _github_summary_lines(payload: dict[str, Any]) -> list[str]:
+    suite = payload.get("suite") if isinstance(payload.get("suite"), dict) else {}
+    lines = ["## Wendell report", ""]
+    decision = payload.get("decision")
+    if isinstance(decision, str):
+        lines.append(f"- Gate: `{decision}`")
+    score = suite.get("suite_score")
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        lines.append(f"- Score: `{score:.2f}`")
+    critical_failures = suite.get("critical_failure_count")
+    if isinstance(critical_failures, int) and not isinstance(critical_failures, bool):
+        lines.append(f"- Critical failures: `{critical_failures}`")
+    scenarios = suite.get("scenario_results") if isinstance(suite.get("scenario_results"), list) else []
+    if scenarios:
+        failed = sum(1 for item in scenarios if isinstance(item, dict) and _scenario_failed(item))
+        lines.append(f"- Scenarios: `{len(scenarios) - failed} passed / {failed} failed`")
+    return lines if len(lines) > 2 else []
+
+
+def _write_report_file(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _scenario_failed(item: dict[str, Any]) -> bool:
+    try:
+        score = float(item.get("score") or 0.0)
+    except (TypeError, ValueError):
+        score = 0.0
+    return score < 1.0 or bool(item.get("critical_failures")) or any(
+        isinstance(assertion, dict) and assertion.get("status") == "failed"
+        for assertion in item.get("assertion_results", [])
+    )
+
+
+def _scenario_failure_message(item: dict[str, Any]) -> str:
+    for assertion in item.get("assertion_results", []):
+        if isinstance(assertion, dict) and assertion.get("status") == "failed":
+            return str(assertion.get("message") or assertion.get("assertion_id") or "assertion failed")
+    failures = item.get("critical_failures")
+    if isinstance(failures, list) and failures:
+        return str(failures[0])
+    return f"scenario score {item.get('score', 0.0)}"
 
 
 def _print_failure_details(suite: SuiteResult) -> None:
