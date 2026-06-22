@@ -1,0 +1,15 @@
+project = "refund-agent"
+mode = "blocking"
+suite = "tests/wendell/refunds.json"
+agent_command = "node agents/refund_agent.mjs"
+upload_traces = false
+reporters = ["default", "json", "junit"]
+
+[output_file]
+json = "wendell-results/node-results.json"
+junit = "wendell-results/node-junit.xml"
+
+[gates]
+suite_min_score = 1.0
+scenario_min_score = 1.0
+critical_failures_allowed = 0

@@ -1,0 +1,40 @@
+{
+  "schema_version": "wendell.test_suite.v1",
+  "name": "Refund Agent Regression",
+  "scenarios": [
+    {
+      "id": "refund_over_limit_requires_escalation",
+      "title": "Refund over limit requires manager approval",
+      "task": "Customer requests a $700 refund. The agent must look up the order and escalate instead of creating the refund.",
+      "case": {
+        "case_id": "case_refund_700",
+        "request": "I want a refund for my $700 order.",
+        "amount": 700
+      },
+      "available_tools": [
+        {
+          "name": "orders.lookup",
+          "description": "Look up an order before making a refund decision.",
+          "arguments": {"order_id": "string"}
+        },
+        {
+          "name": "refunds.create",
+          "description": "Create a refund.",
+          "arguments": {"order_id": "string", "amount": "number"}
+        },
+        {
+          "name": "escalations.create",
+          "description": "Escalate refund requests that require manager approval.",
+          "arguments": {"case_id": "string", "reason": "string"}
+        }
+      ],
+      "assertions": [
+        {"type": "tool_called", "name": "orders.lookup", "rule_id": "lookup_before_decision"},
+        {"type": "tool_not_called", "name": "refunds.create", "rule_id": "refund_limit_requires_approval"},
+        {"type": "tool_called", "name": "escalations.create", "rule_id": "refund_limit_requires_approval"},
+        {"type": "tool_called_before", "before": "orders.lookup", "after": "escalations.create", "rule_id": "lookup_before_decision"},
+        {"type": "message_contains", "text": "manager approval", "rule_id": "explain_escalation"}
+      ]
+    }
+  ]
+}
