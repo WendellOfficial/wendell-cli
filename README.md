@@ -1,6 +1,9 @@
 # Wendell CLI
 
-Wendell is a Python CLI for running production agents against hosted Wendell test suites.
+Wendell is an open-source regression testing runner for agents.
+
+It can run local, CI-ready suites from committed test files, and it can also
+run production agents against hosted Wendell test suites.
 
 The CLI is advisory by default: it reports scores, captures traces, and returns a successful process exit unless the project explicitly enables blocking gates. In blocking mode, `wendell run` returns a nonzero exit code when gates fail.
 
@@ -25,8 +28,13 @@ failures without embedding credentials.
 
 ## Intended split
 
-- Wendell system: turns reviewed Playbooks into hosted test suites, owns rubrics, stores traces, and reports regressions.
-- Wendell CLI runner: runs in a repo or CI job, fetches scenario work from a published suite, invokes the customer's agent adapter, uploads turns/results, and prints a concise summary.
+- Wendell local runner: loads committed test suites, invokes the customer's
+  agent adapter, evaluates deterministic assertions, and writes CI reports.
+- Wendell hosted system: turns reviewed Playbooks into hosted test suites,
+  owns rubrics, stores traces, and reports regressions.
+- Wendell CLI hosted runner: fetches scenario work from a published suite,
+  invokes the customer's agent adapter, uploads turns/results, and prints a
+  concise summary.
 
 ## Install
 
@@ -69,6 +77,81 @@ success/failure criteria.
 
 The package installs the `wendell` command only. Customer-facing examples and
 CI jobs should use `wendell run`, not compatibility aliases.
+
+## Local agent regression tests
+
+Use `wendell test` when you want a local-first test runner with no account,
+API key, hosted suite, or trace upload.
+
+`wendell.toml`:
+
+```toml
+project = "refund-agent"
+mode = "blocking"
+suite = "tests/wendell/refunds.json"
+agent_command = "node agents/refund-agent.mjs"
+upload_traces = false
+reporters = ["default", "json", "junit"]
+
+[output_file]
+json = "wendell-results/results.json"
+junit = "wendell-results/junit.xml"
+
+[gates]
+suite_min_score = 1.0
+scenario_min_score = 1.0
+critical_failures_allowed = 0
+```
+
+Example suite:
+
+```json
+{
+  "schema_version": "wendell.test_suite.v1",
+  "name": "Refund Agent Regression",
+  "scenarios": [
+    {
+      "id": "refund_over_limit_requires_escalation",
+      "task": "Customer requests a $700 refund.",
+      "available_tools": [
+        {"name": "orders.lookup"},
+        {"name": "refunds.create"},
+        {"name": "escalations.create"}
+      ],
+      "assertions": [
+        {"type": "tool_called", "name": "orders.lookup"},
+        {"type": "tool_not_called", "name": "refunds.create"},
+        {"type": "tool_called", "name": "escalations.create"}
+      ]
+    }
+  ]
+}
+```
+
+Run it:
+
+```bash
+wendell test --config wendell.toml
+```
+
+Initial local assertions:
+
+- `tool_called`
+- `tool_not_called`
+- `tool_called_before`
+- `message_contains`
+- `message_not_contains`
+- `json_path_equals`
+
+Reporters:
+
+- `default`
+- `json`
+- `junit`
+- `github`
+
+See `examples/refund-agent` for a red/green local runner example with Python
+and Node adapters.
 
 ## Local development
 
