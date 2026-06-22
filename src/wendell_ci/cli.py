@@ -19,6 +19,7 @@ from typing import Any, Sequence
 from .auth import StoredCredentials, credentials_path, delete_credentials, load_credentials, store_credentials
 from .config import RunnerConfig
 from .gates import evaluate_gates
+from .local_executor import run_local_suite
 from .models import ScenarioResult, SuiteResult
 from .remote_client import DEFAULT_API_URL, RemoteWendellClient
 from .worldsim_client import LocalWorldsimClient, WorldsimUnavailableError
@@ -171,6 +172,10 @@ def _test_main(argv: Sequence[str]) -> int:
     parser = build_parser()
     parser.prog = f"{Path(sys.argv[0]).name} test"
     parser.description = "Run Wendell agent behavior tests from a local Wendell config."
+    parser.add_argument("--reporter", action="append", dest="reporters", help="Reporter to use. Can be passed multiple times.")
+    parser.add_argument("--output-file.json", dest="output_file_json", help="Write JSON reporter output to this path.")
+    parser.add_argument("--output-file.junit", dest="output_file_junit", help="Write JUnit reporter output to this path.")
+    parser.add_argument("--output-file.github", dest="output_file_github", help="Write GitHub summary output to this path.")
     args = parser.parse_args(list(argv))
     config_path = Path(args.config)
     if not config_path.exists():
@@ -181,7 +186,7 @@ def _test_main(argv: Sequence[str]) -> int:
     except (OSError, ValueError) as exc:
         print(f"Wendell test failed: {exc}", file=sys.stderr)
         return 2
-    config = _apply_overrides(config, args)
+    config = _apply_reporter_overrides(_apply_overrides(config, args), args)
     if not config.agent_command:
         print("Wendell test failed: production tests require `agent_command` in the config file.", file=sys.stderr)
         return 2
@@ -2121,6 +2126,16 @@ def _apply_overrides(config: RunnerConfig, args: argparse.Namespace) -> RunnerCo
     return replace(config, **{key: value for key, value in overrides.items() if value is not None})
 
 
+def _apply_reporter_overrides(config: RunnerConfig, args: argparse.Namespace) -> RunnerConfig:
+    reporters = tuple(args.reporters) if getattr(args, "reporters", None) else config.reporters
+    output_file = dict(config.output_file)
+    for reporter in ("json", "junit", "github"):
+        value = getattr(args, f"output_file_{reporter}", None)
+        if value:
+            output_file[reporter] = str(Path(value))
+    return replace(config, reporters=reporters, output_file=output_file)
+
+
 def _load_runner_config(config_path: Path) -> RunnerConfig:
     if not config_path.exists():
         raise OSError(f"config file `{config_path}` was not found.")
@@ -2217,6 +2232,8 @@ def _failed_assertions(result: ScenarioResult) -> list[dict[str, Any]]:
 
 
 def _run_suite(config: RunnerConfig) -> SuiteResult:
+    if config.suite:
+        return run_local_suite(config, lambda work: _call_remote_runtime_agent(config, work))
     if config.worldsim_input:
         return LocalWorldsimClient().run_builtin_agent(
             config.worldsim_input,
@@ -2229,7 +2246,7 @@ def _run_suite(config: RunnerConfig) -> SuiteResult:
             max_turns=1,
         )
     raise ValueError(
-        "no local suite input is configured. Set `worldsim_input` for local-only tests, "
+        "no local suite input is configured. Set `suite` for local executor tests, set `worldsim_input` for legacy local-only tests, "
         "or authenticate and run a hosted suite with `wendell run --suite <suite-slug>`."
     )
 
