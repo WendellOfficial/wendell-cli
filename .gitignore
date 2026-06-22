@@ -2,6 +2,7 @@
 build/
 dist/
 .venv/
+node_modules/
 src/*.egg-info/
 src/worldsim
 __pycache__/
