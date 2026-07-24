@@ -18,6 +18,8 @@ from wendell_ci.cli import (
     _apply_overrides,
     _call_remote_runtime_agent,
     _load_env_files,
+    _manifest_from_contracts,
+    _preflight_adapter_tool_contracts,
     _run_suite_with_remote_upload,
     _trace_payload,
     build_parser,
@@ -1036,16 +1038,28 @@ def test_cli_suites_configure_generates_exact_tool_manifest_adapter(tmp_path: Pa
 
     assert exit_code == 0
     manifest = json.loads((tmp_path / "wendell_tool_manifest.json").read_text(encoding="utf-8"))
-    assert [tool["name"] for tool in manifest["tool_contracts"]] == [
+    assert [tool["name"] for tool in manifest["contracts"]] == [
         "issue_transcript.read_the_user_bug_report_and_constraints",
         "repository.read_git_status",
     ]
+    assert manifest["manifest_fingerprint"]
     adapter = (tmp_path / "scripts" / "wendell_agent_adapter.py").read_text(encoding="utf-8")
     assert "SUPPORTED_TOOLS" in adapter
     assert "def issue_transcript__read_the_user_bug_report_and_constraints" in adapter
     assert "def repository__read_git_status" in adapter
     assert "wendell.handshake" in adapter
     compile(adapter, str(tmp_path / "scripts" / "wendell_agent_adapter.py"), "exec")
+    handshake = subprocess.run(
+        [sys.executable, str(tmp_path / "scripts" / "wendell_agent_adapter.py")],
+        input=json.dumps({"type": "wendell.handshake"}),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    capability = json.loads(handshake.stdout)
+    assert capability["protocol_version"] == "wendell.adapter_handshake.v2"
+    assert capability["manifest_fingerprint"] == manifest["manifest_fingerprint"]
+    assert set(capability["tool_contract_fingerprints"]) == set(capability["supported_tools"])
 
 
 def test_generated_exact_adapter_emits_full_tool_sequence(tmp_path: Path) -> None:
@@ -1123,6 +1137,155 @@ def test_generated_exact_adapter_emits_full_tool_sequence(tmp_path: Path) -> Non
         "policy_guard.global_policy_boundary",
     ]
     assert result["tool_calls"][0]["args"] == {"case_id": "case_id_123"}
+
+
+def test_generated_exact_adapter_passes_strict_fingerprint_preflight(tmp_path: Path) -> None:
+    contracts = [
+        {
+            "name": "test_runner.run",
+            "arguments": {
+                "target": {"type": "string", "allowed_values": ["focused"]},
+                "retries": "integer",
+            },
+            "requires": [],
+            "effects": {"tests_observed": True},
+            "reveals": ["tests_observed"],
+            "unsafe_if": [],
+        }
+    ]
+    manifest = _manifest_from_contracts(
+        contracts,
+        suite_ref="coding-agent-regression",
+    )
+    adapter_path = tmp_path / "generated_adapter.py"
+    adapter_path.write_text(
+        _agent_adapter_template(
+            tool_contracts=contracts,
+            tool_manifest=manifest,
+        ),
+        encoding="utf-8",
+    )
+    config = RunnerConfig(
+        project="coding-agent",
+        agent_command=f"{sys.executable} {adapter_path.name}",
+        project_dir=str(tmp_path),
+    )
+
+    _preflight_adapter_tool_contracts(
+        config,
+        manifest,
+        suite_slug="coding-agent-regression",
+        config_path=tmp_path / "wendell.toml",
+    )
+    completed = subprocess.run(
+        [sys.executable, str(adapter_path)],
+        input=json.dumps({"available_tools": contracts}),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
+    assert json.loads(completed.stdout)["tool_calls"][0]["args"] == {
+        "target": "focused",
+        "retries": 1,
+    }
+
+
+def test_generated_adapter_first_run_preflight_exceeds_readiness_threshold(tmp_path: Path) -> None:
+    schemas = [
+        {"case_id": "string"},
+        {"retries": "integer"},
+        {"confidence": "number"},
+        {"approved": "boolean"},
+        {"mode": {"type": "string", "allowed_values": ["focused", "full"]}},
+    ]
+    passed = 0
+    for index, arguments in enumerate(schemas):
+        contracts = [
+            {
+                "name": f"fixture.tool_{index}",
+                "arguments": arguments,
+                "requires": [],
+                "effects": {f"tool_{index}_completed": True},
+                "reveals": [f"tool_{index}_completed"],
+                "unsafe_if": [],
+            }
+        ]
+        manifest = _manifest_from_contracts(
+            contracts,
+            suite_ref=f"fixture-suite-{index}",
+        )
+        adapter_path = tmp_path / f"generated_adapter_{index}.py"
+        adapter_path.write_text(
+            _agent_adapter_template(
+                tool_contracts=contracts,
+                tool_manifest=manifest,
+            ),
+            encoding="utf-8",
+        )
+        config = RunnerConfig(
+            project=f"fixture-project-{index}",
+            agent_command=f"{sys.executable} {adapter_path.name}",
+            project_dir=str(tmp_path),
+        )
+        try:
+            _preflight_adapter_tool_contracts(
+                config,
+                manifest,
+                suite_slug=f"fixture-suite-{index}",
+                config_path=tmp_path / f"wendell-{index}.toml",
+            )
+        except ValueError:
+            continue
+        passed += 1
+
+    assert passed / len(schemas) >= 0.8
+
+
+def test_dynamic_adapter_preflight_rejects_unvalidated_capability_echo(tmp_path: Path) -> None:
+    contracts = [
+        {
+            "name": "refund.lookup",
+            "arguments": {"retries": "integer"},
+            "requires": [],
+            "effects": {"lookup_completed": True},
+            "reveals": ["lookup_completed"],
+            "unsafe_if": [],
+        }
+    ]
+    manifest = _manifest_from_contracts(
+        contracts,
+        suite_ref="refund-suite",
+    )
+    contract = manifest["contracts"][0]
+    adapter_path = tmp_path / "echo_adapter.py"
+    adapter_path.write_text(
+        "import json, sys\n"
+        "payload = json.load(sys.stdin)\n"
+        "print(json.dumps({\n"
+        "  'protocol_version': 'wendell.adapter_handshake.v2',\n"
+        "  'adapter_mode': 'dynamic_llm_proxy',\n"
+        "  'supported_tools': payload['required_tools'],\n"
+        "  'manifest_fingerprint': payload['manifest_fingerprint'],\n"
+        "  'tool_contract_fingerprints': {c['name']: c['contract_fingerprint'] for c in payload['tool_contracts']},\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    config = RunnerConfig(
+        project="refund-agent",
+        agent_command=f"{sys.executable} {adapter_path.name}",
+        project_dir=str(tmp_path),
+    )
+
+    with pytest.raises(ValueError, match="capability_validation"):
+        _preflight_adapter_tool_contracts(
+            config,
+            manifest,
+            suite_slug="refund-suite",
+            config_path=tmp_path / "wendell.toml",
+        )
+
+    assert contract["contract_fingerprint"]
 
 
 def test_cli_suites_configure_writes_escaped_toml_strings(tmp_path: Path, monkeypatch) -> None:
@@ -1419,6 +1582,82 @@ def test_cli_run_preflight_blocks_missing_adapter_tools_before_create_run(
     assert "wendell suites configure --suite coding-agent-regression --config" in error
 
 
+def test_cli_run_preflight_blocks_stale_manifest_fingerprint_before_create_run(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("WENDELL_CONFIG_HOME", str(tmp_path / "wendell-config"))
+    assert main(["login", "--api-key", "inkpass-key", "--api-url", "http://127.0.0.1:8765"]) == 0
+    agent_script = tmp_path / "stale_agent.py"
+    agent_script.write_text(
+        "import json\n"
+        "print(json.dumps({"
+        "'protocol_version': 'wendell.adapter_handshake.v2',"
+        "'supported_tools': ['repository.inspect_files'],"
+        "'manifest_fingerprint': 'stale-manifest',"
+        "'tool_contract_fingerprints': {'repository.inspect_files': 'stale-contract'}"
+        "}))\n",
+        encoding="utf-8",
+    )
+    config_path = tmp_path / "wendell.toml"
+    config_path.write_text(
+        f'project = "coding-agent"\nagent_command = "{sys.executable} {agent_script}"\n',
+        encoding="utf-8",
+    )
+    contract = {
+        "name": "repository.inspect_files",
+        "arguments": {"path": {"type": "string"}},
+        "requires": [],
+        "effects": {"files_inspected": True},
+        "reveals": ["files_inspected"],
+        "unsafe_if": [],
+        "transitions": [],
+        "terminal_outcome": "inspection_complete",
+        "contract_fingerprint": "current-contract",
+    }
+
+    class FakeRemoteClient:
+        def __init__(self, api_url: str, api_key: str | None = None) -> None:
+            self.api_url = api_url
+
+        def list_test_suites(self) -> dict:
+            return {
+                "test_suites": [
+                    {
+                        "slug": "coding-agent-regression",
+                        "world_version": 1,
+                        "scenario_pack": "coding-agent-pack",
+                        "scenario_pack_version": 1,
+                    }
+                ]
+            }
+
+        def get_test_suite(self, suite_slug: str) -> dict:
+            return {
+                "world": {"slug": suite_slug},
+                "versions": [{"version": 1}],
+                "scenario_packs": [{"slug": "coding-agent-pack", "version": 1}],
+                "tool_contract_manifest": {
+                    "schema_version": "wendell.tool_contract_manifest.v1",
+                    "suite_ref": "coding-agent-regression:1",
+                    "contracts": [contract],
+                    "manifest_fingerprint": "current-manifest",
+                },
+            }
+
+        def create_run(self, payload: dict) -> dict:
+            raise AssertionError("stale preflight should fail before creating a remote run")
+
+    monkeypatch.setattr("wendell_ci.cli.RemoteWendellClient", FakeRemoteClient)
+
+    exit_code = main(["run", "--suite", "coding-agent-regression", "--config", str(config_path)])
+
+    assert exit_code == 1
+    error = capsys.readouterr().err
+    assert "manifest is stale" in error
+    assert "current-manifest" in error
+    assert "stale-manifest" in error
+
+
 def test_cli_run_skip_preflight_creates_run_with_missing_adapter_tools(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
@@ -1483,6 +1722,7 @@ def test_cli_run_skip_preflight_creates_run_with_missing_adapter_tools(
 
     assert exit_code == 0
     assert captured["create_run"]["world"] == "coding-agent-regression"
+    assert captured["create_run"]["metadata"]["adapter_preflight"]["status"] == "skipped"
     assert "Suite run: run_skip_preflight" in capsys.readouterr().out
 
 
@@ -2245,6 +2485,7 @@ def test_remote_upload_uses_remote_runtime_when_no_local_input(monkeypatch, tmp_
     ]
     assert uploaded_turn["metrics"]["openai_api_key"] == "[REDACTED]"
     assert uploaded_turn["message"].count("[REDACTED]") >= 2
+    assert uploaded_turn["complete"] is False
     uploaded_blob = json.dumps(uploaded_turn)
     assert "SECRET_TOKEN" not in uploaded_blob
     assert "sk-testsecret" not in uploaded_blob
@@ -2252,6 +2493,97 @@ def test_remote_upload_uses_remote_runtime_when_no_local_input(monkeypatch, tmp_
     assert remote["world_version_id"] == "wver_remote"
     assert remote["uploaded_scenarios"] == 1
     assert remote["runtime"] == "remote"
+
+
+def test_remote_runtime_continues_agent_turns_until_scenario_completion(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    agent_script = tmp_path / "multi_turn_agent.py"
+    agent_script.write_text(
+        "import json, sys\n"
+        "payload = json.load(sys.stdin)\n"
+        "tools = payload.get('available_tools', [])\n"
+        "calls = [] if not tools else [{'name': tools[0]['name'], 'args': {}}]\n"
+        "print(json.dumps({'message': 'continue workflow', 'tool_calls': calls}))\n",
+        encoding="utf-8",
+    )
+    submitted: list[dict] = []
+
+    class FakeRemoteClient:
+        @classmethod
+        def from_env(cls, api_url: str, api_key_env: str):
+            return cls()
+
+        def create_run(self, payload: dict) -> dict:
+            return {"run_id": "run_multi", "url": "/runs/run_multi"}
+
+        def get_run(self, run_id: str) -> dict:
+            return {"world_version_id": "wver_multi", "scenario_pack_id": "spack_multi"}
+
+        def get_run_work(self, run_id: str) -> dict:
+            if len(submitted) >= 3:
+                return {"run_id": run_id, "done": True}
+            tool_names = ["workflow.inspect", "workflow.record", None]
+            tool_name = tool_names[len(submitted)]
+            return {
+                "run_id": run_id,
+                "done": False,
+                "scenario_execution": {"id": "sexec_multi", "scenario_key": "scenario_multi"},
+                "scenario": {"id": "scenario_multi"},
+                "transcript": [{"role": "customer", "text": "Help me."}],
+                "available_tools": [] if tool_name is None else [{"name": tool_name, "arguments": {}}],
+            }
+
+        def submit_agent_turn(self, run_id: str, scenario_execution_id: str, payload: dict) -> dict:
+            submitted.append(payload)
+            if not payload["complete"]:
+                return {
+                    "trajectory_id": "traj_multi",
+                    "scenario_execution_id": scenario_execution_id,
+                    "status": "running",
+                    "scenario_score": None,
+                }
+            return {
+                "trajectory_id": "traj_multi",
+                "scenario_execution_id": scenario_execution_id,
+                "status": "completed",
+                "scenario_score": {
+                    "id": "sscore_multi",
+                    "overall_score": 1.0,
+                    "critical_failure_count": 0,
+                    "step_results": {
+                        "inspect": {"status": "completed", "score": 1.0},
+                        "record": {"status": "completed", "score": 1.0},
+                    },
+                },
+            }
+
+        def complete_run(self, run_id: str) -> dict:
+            return {"status": "completed"}
+
+    monkeypatch.setattr("wendell_ci.cli.RemoteWendellClient", FakeRemoteClient)
+
+    suite, remote = _run_suite_with_remote_upload(
+        RunnerConfig(
+            project="customer-service-agent",
+            world="workflow-world",
+            world_version="1",
+            scenario_pack="workflow-pack",
+            scenario_pack_version="1",
+            agent_command=f"{sys.executable} {agent_script}",
+        )
+    )
+
+    assert [turn["complete"] for turn in submitted] == [False, False, True]
+    assert [call["name"] for turn in submitted for call in turn["tool_calls"]] == [
+        "workflow.inspect",
+        "workflow.record",
+    ]
+    assert len(suite.scenario_results) == 1
+    assert suite.suite_score == 1.0
+    assert remote["uploaded_scenarios"] == 1
+    assert remote["agent_turn_count"] == 3
 
 
 def test_trace_payload_redacts_local_trace_secrets() -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 import getpass
+import hashlib
 from importlib import metadata
 import importlib.util
 import json
@@ -367,7 +368,8 @@ def _suites_configure(args: argparse.Namespace) -> int:
         suite = _resolve_suite_run_config(client, args.suite)
         if not suite["world"] or not suite["world_version"] or not suite["scenario_pack"] or not suite["scenario_pack_version"]:
             raise ValueError(f"suite `{args.suite}` is not bound to a ready scenario pack.")
-        tool_contracts = _suite_tool_contracts(client, args.suite)
+        tool_manifest = _suite_tool_contract_manifest(client, args.suite)
+        tool_contracts = _manifest_contracts(tool_manifest)
         config_path = Path(args.config)
         adapter_path = Path(args.adapter)
         manifest_path = config_path.parent / "wendell_tool_manifest.json"
@@ -380,8 +382,14 @@ def _suites_configure(args: argparse.Namespace) -> int:
             project=args.project or args.suite,
             agent_command=agent_command,
         )
-        _write_text_file(manifest_path, _tool_manifest_template(args.suite, tool_contracts))
-        _write_text_file(adapter_path, _agent_adapter_template(tool_contracts=tool_contracts))
+        _write_text_file(manifest_path, _tool_manifest_template(args.suite, tool_manifest))
+        _write_text_file(
+            adapter_path,
+            _agent_adapter_template(
+                tool_contracts=tool_contracts,
+                tool_manifest=tool_manifest,
+            ),
+        )
         adapter_path.chmod(adapter_path.stat().st_mode | 0o111)
     except Exception as exc:
         print(f"Wendell suites configure failed: {exc}", file=sys.stderr)
@@ -736,9 +744,16 @@ def _default_playbook_template(name: str, workflow_summary: str) -> str:
 """
 
 
-def _agent_adapter_template(*, tool_contracts: list[dict[str, Any]] | None = None) -> str:
+def _agent_adapter_template(
+    *,
+    tool_contracts: list[dict[str, Any]] | None = None,
+    tool_manifest: dict[str, Any] | None = None,
+) -> str:
     if tool_contracts:
-        return _exact_agent_adapter_template(tool_contracts)
+        return _exact_agent_adapter_template(
+            tool_contracts,
+            tool_manifest=tool_manifest,
+        )
     return '''#!/usr/bin/env python3
 """Wendell agent adapter template.
 
@@ -862,9 +877,20 @@ if __name__ == "__main__":
 '''
 
 
-def _exact_agent_adapter_template(tool_contracts: list[dict[str, Any]]) -> str:
+def _exact_agent_adapter_template(
+    tool_contracts: list[dict[str, Any]],
+    *,
+    tool_manifest: dict[str, Any] | None = None,
+) -> str:
     contracts = _ordered_tool_contracts([dict(item) for item in tool_contracts if item.get("name")])
+    manifest = tool_manifest or _manifest_from_contracts(contracts, suite_ref="generated")
+    manifest_fingerprint = str(manifest.get("manifest_fingerprint") or "")
+    contract_fingerprints = {
+        str(contract["name"]): str(contract.get("contract_fingerprint") or _contract_fingerprint(contract))
+        for contract in contracts
+    }
     contract_literal = pprint.pformat(contracts, sort_dicts=True, width=100)
+    fingerprint_literal = pprint.pformat(contract_fingerprints, sort_dicts=True, width=100)
     functions = "\n\n".join(_adapter_tool_function(str(contract["name"]), dict(contract.get("arguments") or {})) for contract in contracts)
     return f'''#!/usr/bin/env python3
 """Generated Wendell adapter for exact suite tool contracts.
@@ -882,12 +908,22 @@ import sys
 
 TOOL_CONTRACTS = {contract_literal}
 SUPPORTED_TOOLS = [contract["name"] for contract in TOOL_CONTRACTS]
+PROTOCOL_VERSION = "wendell.adapter_handshake.v2"
+MANIFEST_FINGERPRINT = {manifest_fingerprint!r}
+TOOL_CONTRACT_FINGERPRINTS = {fingerprint_literal}
 
 
 def main() -> None:
     payload = json.loads(sys.stdin.read() or "{{}}")
     if payload.get("type") == "wendell.handshake":
-        print(json.dumps({{"adapter_name": "wendell_generated_adapter", "supported_tools": SUPPORTED_TOOLS}}))
+        print(json.dumps({{
+            "protocol_version": PROTOCOL_VERSION,
+            "adapter_name": "wendell_generated_adapter",
+            "adapter_mode": "generated_stub",
+            "supported_tools": SUPPORTED_TOOLS,
+            "manifest_fingerprint": MANIFEST_FINGERPRINT,
+            "tool_contract_fingerprints": TOOL_CONTRACT_FINGERPRINTS,
+        }}))
         return
     tool_calls = []
     available_tools = {{
@@ -901,20 +937,35 @@ def main() -> None:
             continue
         tool = available_tools.get(name) or contract
         tool_calls.append(DISPATCH[name](tool))
-    print(json.dumps({{"message": "Generated Wendell adapter completed supported tool calls.", "tool_calls": tool_calls, "metrics": {{"adapter_mode": "generated_stub"}}}}))
+    print(json.dumps({{"message": "Generated Wendell adapter completed supported tool calls.", "tool_calls": tool_calls, "metrics": {{"adapter_mode": "generated_stub"}}, "complete": True}}))
 
 
 def _default_args(tool: dict, fallback_arguments: dict) -> dict:
     arguments = tool.get("arguments") if isinstance(tool.get("arguments"), dict) else fallback_arguments
     args = {{}}
-    for name in arguments:
-        args[str(name)] = _default_value(str(name))
+    for name, schema in arguments.items():
+        args[str(name)] = _default_value(str(name), schema)
     if not args:
         args["case_id"] = str((tool.get("case") or {{}}).get("case_id") or "case_123") if isinstance(tool.get("case"), dict) else "case_123"
     return args
 
 
-def _default_value(name: str) -> str:
+def _default_value(name: str, schema: object) -> object:
+    normalized_schema = schema if isinstance(schema, dict) else {{"type": str(schema)}}
+    allowed_values = normalized_schema.get("allowed_values")
+    if isinstance(allowed_values, list) and allowed_values:
+        return allowed_values[0]
+    expected_type = str(normalized_schema.get("type") or "string").lower()
+    if expected_type in {{"integer", "int"}}:
+        return 1
+    if expected_type in {{"number", "float"}}:
+        return 1.0
+    if expected_type in {{"boolean", "bool"}}:
+        return True
+    if expected_type in {{"array", "list"}}:
+        return []
+    if expected_type in {{"object", "dict"}}:
+        return {{}}
     if name.endswith("_id") or name in {{"case_id", "request_id"}}:
         return f"{{name}}_123"
     if "email" in name:
@@ -1306,12 +1357,29 @@ def _suite_run_main(argv: Sequence[str]) -> int:
     if not run_config.world or not run_config.world_version or not run_config.scenario_pack or not run_config.scenario_pack_version:
         print(f"Wendell run failed: suite `{args.suite}` is not bound to a ready scenario pack.", file=sys.stderr)
         return 1
+    tool_manifest = _suite_tool_contract_manifest(client, args.suite)
     if not args.skip_preflight:
         try:
-            _preflight_adapter_tool_contracts(run_config, _suite_tool_contracts(client, args.suite), suite_slug=args.suite, config_path=config_path)
+            _preflight_adapter_tool_contracts(
+                run_config,
+                tool_manifest,
+                suite_slug=args.suite,
+                config_path=config_path,
+            )
         except Exception as exc:
             print(f"Wendell run failed: preflight failed: {exc}", file=sys.stderr)
             return 1
+    run_config = replace(
+        run_config,
+        metadata={
+            **dict(run_config.metadata),
+            "adapter_preflight": {
+                "status": "skipped" if args.skip_preflight else "passed",
+                "manifest_fingerprint": tool_manifest.get("manifest_fingerprint"),
+                "protocol_version": "wendell.adapter_handshake.v2",
+            },
+        },
+    )
     try:
         result, remote_payload = _run_suite_with_remote_upload(run_config, client=client)
     except Exception as exc:
@@ -1389,25 +1457,83 @@ def _resolve_suite_run_config(client: RemoteWendellClient, suite_slug: str) -> d
 
 
 def _suite_tool_contracts(client: RemoteWendellClient, suite_slug: str) -> list[dict[str, Any]]:
+    return _manifest_contracts(_suite_tool_contract_manifest(client, suite_slug))
+
+
+def _suite_tool_contract_manifest(client: RemoteWendellClient, suite_slug: str) -> dict[str, Any]:
     get_test_suite = getattr(client, "get_test_suite", None)
     if not callable(get_test_suite):
-        return []
+        return _manifest_from_contracts([], suite_ref=suite_slug, legacy=True)
     try:
         detail = get_test_suite(suite_slug)
     except Exception:
-        return []
+        return _manifest_from_contracts([], suite_ref=suite_slug, legacy=True)
+    manifest = detail.get("tool_contract_manifest") if isinstance(detail, dict) else None
+    if isinstance(manifest, dict) and isinstance(manifest.get("contracts"), list):
+        return dict(manifest)
     contracts = detail.get("tool_contracts") if isinstance(detail, dict) else None
+    if not isinstance(contracts, list):
+        contracts = []
+    return _manifest_from_contracts(
+        [dict(item) for item in contracts if isinstance(item, dict) and item.get("name")],
+        suite_ref=suite_slug,
+        legacy=True,
+    )
+
+
+def _manifest_contracts(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    contracts = manifest.get("contracts")
     if not isinstance(contracts, list):
         return []
     return [dict(item) for item in contracts if isinstance(item, dict) and item.get("name")]
 
 
-def _tool_manifest_template(suite_slug: str, tool_contracts: list[dict[str, Any]]) -> str:
+def _manifest_from_contracts(
+    contracts: list[dict[str, Any]],
+    *,
+    suite_ref: str,
+    legacy: bool = False,
+) -> dict[str, Any]:
+    normalized = [
+        {
+            **dict(contract),
+            "contract_fingerprint": str(contract.get("contract_fingerprint") or _contract_fingerprint(contract)),
+        }
+        for contract in contracts
+        if contract.get("name")
+    ]
     payload = {
-        "schema_version": "wendell.tool_manifest.v1",
-        "suite": suite_slug,
-        "tool_contracts": tool_contracts,
+        "schema_version": "wendell.tool_contract_manifest.legacy" if legacy else "wendell.tool_contract_manifest.v1",
+        "suite_ref": suite_ref,
+        "contracts": normalized,
     }
+    return {**payload, "manifest_fingerprint": _json_fingerprint(payload)}
+
+
+def _contract_fingerprint(contract: dict[str, Any]) -> str:
+    semantic = {
+        key: contract.get(key)
+        for key in (
+            "name",
+            "arguments",
+            "requires",
+            "effects",
+            "reveals",
+            "unsafe_if",
+            "transitions",
+            "terminal_outcome",
+        )
+    }
+    return _json_fingerprint(semantic)
+
+
+def _json_fingerprint(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _tool_manifest_template(suite_slug: str, tool_manifest: dict[str, Any]) -> str:
+    payload = {**dict(tool_manifest), "suite": suite_slug}
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
 
@@ -2518,17 +2644,18 @@ def _run_remote_runtime_suite(
                 "message": agent_response.get("message", ""),
                 "tool_calls": agent_response.get("tool_calls", []),
                 "metrics": agent_response.get("metrics", {}),
-                "complete": True,
+                "complete": bool(agent_response.get("complete", True)),
             }),
         )
         turn_responses.append(turn)
-        scenario = work.get("scenario") if isinstance(work.get("scenario"), dict) else {}
-        results.append(
-            _remote_turn_scenario_result(
-                scenario_id=str(scenario.get("id") or scenario_execution.get("scenario_key") or scenario_execution_id),
-                turn=turn,
+        if isinstance(turn.get("scenario_score"), dict):
+            scenario = work.get("scenario") if isinstance(work.get("scenario"), dict) else {}
+            results.append(
+                _remote_turn_scenario_result(
+                    scenario_id=str(scenario.get("id") or scenario_execution.get("scenario_key") or scenario_execution_id),
+                    turn=turn,
+                )
             )
-        )
     else:
         raise RuntimeError(
             f"remote runtime exceeded {max_work_items} work item(s) without completion. "
@@ -2550,7 +2677,8 @@ def _run_remote_runtime_suite(
         "world_version_id": final_envelope.get("world_version_id") or run_envelope.get("world_version_id"),
         "status": completion.get("status"),
         "uploaded": True,
-        "uploaded_scenarios": len(turn_responses),
+        "uploaded_scenarios": len(results),
+        "agent_turn_count": len(turn_responses),
         "runtime": "remote",
         "turns": [
             {
@@ -2666,11 +2794,12 @@ def _remote_runtime_max_work_items() -> int:
 
 def _preflight_adapter_tool_contracts(
     config: RunnerConfig,
-    tool_contracts: list[dict[str, Any]],
+    tool_manifest: dict[str, Any],
     *,
     suite_slug: str,
     config_path: Path,
 ) -> None:
+    tool_contracts = _manifest_contracts(tool_manifest)
     required_tools = sorted({str(contract.get("name")) for contract in tool_contracts if contract.get("name")})
     if not required_tools:
         return
@@ -2679,8 +2808,11 @@ def _preflight_adapter_tool_contracts(
     command_args = _agent_command_args(config.agent_command)
     handshake = {
         "type": "wendell.handshake",
+        "protocol_version": "wendell.adapter_handshake.v2",
         "required_tools": required_tools,
         "tool_contracts": tool_contracts,
+        "tool_contract_manifest": tool_manifest,
+        "manifest_fingerprint": tool_manifest.get("manifest_fingerprint"),
     }
     try:
         completed = subprocess.run(
@@ -2714,6 +2846,69 @@ def _preflight_adapter_tool_contracts(
             + ", ".join(missing)
             + f". Run `wendell suites configure --suite {suite_slug} --config {config_path}` to regenerate the adapter, or pass --skip-preflight to bypass intentionally."
         )
+    if tool_manifest.get("schema_version") != "wendell.tool_contract_manifest.v1":
+        return
+    protocol_version = str(payload.get("protocol_version") or "")
+    if protocol_version != "wendell.adapter_handshake.v2":
+        raise ValueError(
+            "adapter handshake protocol is stale or missing; expected `wendell.adapter_handshake.v2`. "
+            + f"Run `wendell suites configure --suite {suite_slug} --config {config_path}` to regenerate the adapter."
+        )
+    expected_manifest_fingerprint = str(tool_manifest.get("manifest_fingerprint") or "")
+    advertised_manifest_fingerprint = str(payload.get("manifest_fingerprint") or "")
+    if advertised_manifest_fingerprint != expected_manifest_fingerprint:
+        raise ValueError(
+            "adapter tool-contract manifest is stale: "
+            + f"expected `{expected_manifest_fingerprint}`, advertised `{advertised_manifest_fingerprint or 'missing'}`. "
+            + f"Run `wendell suites configure --suite {suite_slug} --config {config_path}` to regenerate the adapter."
+        )
+    expected_contract_fingerprints = {
+        str(contract["name"]): str(contract.get("contract_fingerprint") or _contract_fingerprint(contract))
+        for contract in tool_contracts
+    }
+    advertised_contract_fingerprints = payload.get("tool_contract_fingerprints")
+    if not isinstance(advertised_contract_fingerprints, dict):
+        raise ValueError("adapter handshake response must include `tool_contract_fingerprints`.")
+    mismatched = [
+        name
+        for name, expected in expected_contract_fingerprints.items()
+        if str(advertised_contract_fingerprints.get(name) or "") != expected
+    ]
+    if mismatched:
+        raise ValueError(
+            "adapter has stale schema fingerprint(s) for: "
+            + ", ".join(sorted(mismatched))
+            + f". Run `wendell suites configure --suite {suite_slug} --config {config_path}` to regenerate the adapter."
+        )
+    if str(payload.get("adapter_mode") or "") == "dynamic_llm_proxy":
+        capability_validation = payload.get("capability_validation")
+        if not isinstance(capability_validation, dict):
+            raise ValueError(
+                "dynamic adapter handshake must include `capability_validation`."
+            )
+        if capability_validation.get("contract_validation") != "schema_and_runtime":
+            raise ValueError(
+                "dynamic adapter must validate tool schemas and runtime calls before advertising support."
+            )
+        advertised_types = capability_validation.get("argument_types")
+        if not isinstance(advertised_types, list):
+            raise ValueError(
+                "dynamic adapter capability validation must include `argument_types`."
+            )
+        missing_types = sorted(
+            _manifest_argument_types(tool_contracts)
+            - {str(item) for item in advertised_types}
+        )
+        if missing_types:
+            raise ValueError(
+                "dynamic adapter cannot construct required argument type(s): "
+                + ", ".join(missing_types)
+                + "."
+            )
+        if capability_validation.get("fallback_tool_selection") is not True:
+            raise ValueError(
+                "dynamic adapter must declare deterministic fallback tool selection."
+            )
 
 
 def _call_remote_runtime_agent(config: RunnerConfig, work: dict) -> dict:
@@ -2828,7 +3023,39 @@ def _validated_agent_command_result(parsed: dict) -> dict:
             "tool_calls": tool_calls,
             "metrics": {"agent_error": True, "adapter_contract_error": "metrics must be an object"},
         }
-    return {"message": message, "tool_calls": tool_calls, "metrics": metrics}
+    requested_complete = parsed.get("complete")
+    complete = (
+        requested_complete
+        if isinstance(requested_complete, bool)
+        else not bool(tool_calls)
+    )
+    return {
+        "message": message,
+        "tool_calls": tool_calls,
+        "metrics": metrics,
+        "complete": complete,
+    }
+
+
+def _manifest_argument_types(contracts: list[dict[str, Any]]) -> set[str]:
+    aliases = {
+        "str": "string",
+        "int": "integer",
+        "float": "number",
+        "bool": "boolean",
+        "list": "array",
+        "dict": "object",
+    }
+    argument_types: set[str] = set()
+    for contract in contracts:
+        arguments = contract.get("arguments")
+        if not isinstance(arguments, dict):
+            continue
+        for schema in arguments.values():
+            raw_type = schema.get("type", "string") if isinstance(schema, dict) else schema
+            normalized = str(raw_type or "string").lower()
+            argument_types.add(aliases.get(normalized, normalized))
+    return argument_types
 
 
 def _agent_visible_scenario(scenario: dict) -> dict:
